@@ -1,0 +1,100 @@
+workflows:
+  # ==========================================================================
+  # MAIN WORKFLOW: Runs on Codemagic Mac mini M2 (Scheduled 24/7 + Manual Tap)
+  # ==========================================================================
+  zhoryx-auto-agent:
+    name: "🚀 Zhoryx 24/7 Trendy Meesho -> Shoopy AI Agent"
+    instance_type: mac_mini_m2
+    max_build_duration: 35
+    inputs:
+      products_per_run:
+        description: "How many ultra-trending Meesho products to add right now?"
+        default: "3"
+      rebuild_categories:
+        description: "Force refresh all Category & Sub-Category photos? (auto / true)"
+        default: "auto"
+    environment:
+      groups:
+        - zhoryx_secrets
+      vars:
+        PRODUCTS_PER_RUN: ${{ inputs.products_per_run }}
+        REBUILD_CATEGORIES: ${{ inputs.rebuild_categories }}
+        ZHORYX_VAULT_DIR: "$HOME/.zhoryx_vault"
+    cache:
+      cache_paths:
+        - ~/.zhoryx_vault
+        - ~/Library/Caches/ms-playwright
+    scripts:
+      - name: Install Python & Mac Safari WebKit Scraper
+        script: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m playwright install webkit
+
+      - name: Run Zhoryx AI Agent (Categories + Meesho Sourcing + 5 Photos + Margin)
+        script: |
+          mkdir -p "$HOME/.zhoryx_vault"
+          python3 agent.py --count "${PRODUCTS_PER_RUN:-3}"
+
+      - name: Sync Private Supplier Links to Private GitHub Repo (Optional if GITHUB_PAT set)
+        script: |
+          if [ -n "$GITHUB_PAT" ] && [ -n "$CM_REPO_SLUG" ]; then
+            git config user.name "Zhoryx AI Agent"
+            git config user.email "vault@zhoryx.store.shoopy.in"
+            git checkout -B "${CM_BRANCH:-main}"
+            git add private_vault/SUPPLIER_LINKS.md private_vault/SUPPLIER_DASHBOARD.html private_vault/supplier_vault.csv
+            git diff --staged --quiet || (
+              git commit -m "🔒 Update Private Meesho Supplier Vault [skip ci]" &&
+              git push "https://x-access-token:${GITHUB_PAT}@github.com/${CM_REPO_SLUG}.git" "HEAD:${CM_BRANCH:-main}"
+            )
+          else
+            echo "ℹ️ Private Supplier Vault saved in Codemagic Build Artifacts & Persistent Mac Cache!"
+          fi
+    artifacts:
+      - private_vault/SUPPLIER_DASHBOARD.html
+      - private_vault/SUPPLIER_LINKS.md
+      - private_vault/supplier_vault.csv
+
+  # ==========================================================================
+  # ZERO-PC iPHONE LOGIN HELPER #1: Send 4-Digit Shoopy OTP to Your iPhone
+  # ==========================================================================
+  1-iphone-send-otp:
+    name: "📲 Step 1 (iPhone Login): Send Shoopy OTP to Phone/WhatsApp"
+    instance_type: mac_mini_m2
+    max_build_duration: 5
+    inputs:
+      phone_number:
+        description: "Your Shoopy mobile number (10 digits)"
+        default: "7589165013"
+    cache:
+      cache_paths:
+        - ~/.zhoryx_vault
+    scripts:
+      - name: Send Shoopy OTP
+        script: |
+          python3 -m pip install requests Pillow
+          python3 agent.py --send-otp --phone "${{ inputs.phone_number }}"
+
+  # ==========================================================================
+  # ZERO-PC iPHONE LOGIN HELPER #2: Enter 4-Digit OTP & Save Session on Mac
+  # ==========================================================================
+  2-iphone-verify-otp:
+    name: "🔑 Step 2 (iPhone Login): Enter 4-Digit OTP & Save Session"
+    instance_type: mac_mini_m2
+    max_build_duration: 5
+    inputs:
+      otp_code:
+        description: "Enter the 4-digit OTP you just received on WhatsApp/SMS"
+        default: ""
+      phone_number:
+        description: "Your Shoopy mobile number"
+        default: "7589165013"
+    cache:
+      cache_paths:
+        - ~/.zhoryx_vault
+    scripts:
+      - name: Verify OTP & Save Token into Persistent Mac Vault
+        script: |
+          python3 -m pip install requests Pillow
+          mkdir -p "$HOME/.zhoryx_vault"
+          python3 agent.py --verify-otp "${{ inputs.otp_code }}" --phone "${{ inputs.phone_number }}"
