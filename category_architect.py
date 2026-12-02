@@ -62,36 +62,53 @@ def sync_and_rearrange_categories(
             needs_photo = should_upgrade_existing_photos or not matched_parent.get("thumbnail")
 
             if (needs_rename or needs_photo) and not dry_run:
-                new_thumb = None
-                if needs_photo:
-                    print(f"   🎨 Upgrading cover photo for Parent Category: '{target_name}'...")
-                    img_b = photo_studio.generate_single_studio_photo(bp["image_prompt"])
-                    new_thumb = client.upload_image(img_b, filename=f"cat-{slugify(target_name)}.jpg")
+                try:
+                    new_thumb = None
+                    if needs_photo:
+                        print(f"   🎨 Upgrading cover photo for Parent Category: '{target_name}'...")
+                        img_b = photo_studio.generate_single_studio_photo(bp["image_prompt"], search_hint=target_name)
+                        new_thumb = client.upload_image(img_b, filename=f"cat-{slugify(target_name)}.jpg")
 
-                if needs_rename:
-                    print(f"   ✏️  Fixing category name '{matched_parent.get('name')}' -> '{target_name}'...")
+                    if needs_rename:
+                        print(f"   ✏️  Fixing category name '{matched_parent.get('name')}' -> '{target_name}'...")
 
-                updated = client.update_category(
-                    cat_id=matched_parent["id"],
-                    existing_cat=matched_parent,
-                    new_name=target_name,
-                    new_description=bp["description"],
-                    new_thumbnail=new_thumb,
-                )
-                parent_slug = (updated or {}).get("slug") or parent_slug
+                    updated = client.update_category(
+                        cat_id=matched_parent["id"],
+                        existing_cat=matched_parent,
+                        new_name=target_name,
+                        new_description=bp["description"],
+                        new_thumbnail=new_thumb,
+                    )
+                    parent_slug = (updated or {}).get("slug") or parent_slug
+                except Exception as exc:
+                    print(f"   [warn] Category update skipped for '{target_name}': {exc}")
         else:
             print(f"   ✨ Creating Parent Category: '{target_name}' with eye-catching photo...")
             if dry_run:
                 parent_slug = f"{slugify(target_name)}-{config.ORG_ID}"
             else:
-                img_b = photo_studio.generate_single_studio_photo(bp["image_prompt"])
-                thumb_url = client.upload_image(img_b, filename=f"cat-{slugify(target_name)}.jpg")
-                created = client.create_category(
-                    name=target_name,
-                    description=bp["description"],
-                    thumbnail_url=thumb_url,
-                )
-                parent_slug = (created or {}).get("slug") or slugify(target_name)
+                try:
+                    img_b = photo_studio.generate_single_studio_photo(bp["image_prompt"], search_hint=target_name)
+                    thumb_url = client.upload_image(img_b, filename=f"cat-{slugify(target_name)}.jpg")
+                    created = client.create_category(
+                        name=target_name,
+                        description=bp["description"],
+                        thumbnail_url=thumb_url,
+                    )
+                    parent_slug = (created or {}).get("slug") or slugify(target_name)
+                except Exception as exc:
+                    print(f"   [warn] Creating category '{target_name}' warning (retrying unique slug): {exc}")
+                    try:
+                        created = client.create_category(
+                            name=target_name,
+                            description=bp["description"],
+                            thumbnail_url=thumb_url,
+                            custom_slug=f"{slugify(target_name)}-{config.ORG_ID}",
+                        )
+                        parent_slug = (created or {}).get("slug") or f"{slugify(target_name)}-{config.ORG_ID}"
+                    except Exception as exc2:
+                        print(f"   [warn] Fallback category note: {exc2}")
+                        parent_slug = f"{slugify(target_name)}-{config.ORG_ID}"
 
         ordered_parent_slugs.append(parent_slug)
         parent_info = {"name": target_name, "slug": parent_slug, "subs": []}
@@ -105,31 +122,48 @@ def sync_and_rearrange_categories(
             if matched_sub:
                 sub_slug = matched_sub.get("slug") or slugify(sub_name)
                 if (force_refresh_photos or not matched_sub.get("thumbnail")) and not dry_run:
-                    print(f"      🎨 Upgrading photo for Sub-Category: '{sub_name}'...")
-                    s_img = photo_studio.generate_single_studio_photo(sub_bp["image_prompt"])
-                    s_thumb = client.upload_image(s_img, filename=f"subcat-{slugify(sub_name)}.jpg")
-                    client.update_category(
-                        cat_id=matched_sub["id"],
-                        existing_cat=matched_sub,
-                        new_name=sub_name,
-                        new_description=sub_bp["description"],
-                        new_thumbnail=s_thumb,
-                        parent_cat_slug=parent_slug,
-                    )
+                    try:
+                        print(f"      🎨 Upgrading photo for Sub-Category: '{sub_name}'...")
+                        s_img = photo_studio.generate_single_studio_photo(sub_bp["image_prompt"], search_hint=sub_name)
+                        s_thumb = client.upload_image(s_img, filename=f"subcat-{slugify(sub_name)}.jpg")
+                        client.update_category(
+                            cat_id=matched_sub["id"],
+                            existing_cat=matched_sub,
+                            new_name=sub_name,
+                            new_description=sub_bp["description"],
+                            new_thumbnail=s_thumb,
+                            parent_cat_slug=parent_slug,
+                        )
+                    except Exception as exc:
+                        print(f"      [warn] Sub-category photo update skipped for '{sub_name}': {exc}")
             else:
                 print(f"      ↳ Creating Sub-Category: '{target_name}' -> '{sub_name}'...")
                 if dry_run:
                     sub_slug = f"{slugify(sub_name)}-{config.ORG_ID}"
                 else:
-                    s_img = photo_studio.generate_single_studio_photo(sub_bp["image_prompt"])
-                    s_thumb = client.upload_image(s_img, filename=f"subcat-{slugify(sub_name)}.jpg")
-                    created_sub = client.create_category(
-                        name=sub_name,
-                        description=sub_bp["description"],
-                        thumbnail_url=s_thumb,
-                        parent_cat_slug=parent_slug,
-                    )
-                    sub_slug = (created_sub or {}).get("slug") or slugify(sub_name)
+                    try:
+                        s_img = photo_studio.generate_single_studio_photo(sub_bp["image_prompt"], search_hint=sub_name)
+                        s_thumb = client.upload_image(s_img, filename=f"subcat-{slugify(sub_name)}.jpg")
+                        created_sub = client.create_category(
+                            name=sub_name,
+                            description=sub_bp["description"],
+                            thumbnail_url=s_thumb,
+                            parent_cat_slug=parent_slug,
+                        )
+                        sub_slug = (created_sub or {}).get("slug") or slugify(sub_name)
+                    except Exception as exc:
+                        print(f"      [warn] Sub-category '{sub_name}' note (retrying unique slug): {exc}")
+                        try:
+                            created_sub = client.create_category(
+                                name=sub_name,
+                                description=sub_bp["description"],
+                                thumbnail_url=s_thumb,
+                                parent_cat_slug=parent_slug,
+                                custom_slug=f"{slugify(sub_name)}-{config.ORG_ID}",
+                            )
+                            sub_slug = (created_sub or {}).get("slug") or f"{slugify(sub_name)}-{config.ORG_ID}"
+                        except Exception:
+                            sub_slug = parent_slug
 
             sub_entry = {
                 "name": sub_name,

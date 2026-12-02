@@ -129,9 +129,11 @@ def run_merchandising_cycle(
         elif not sub_cat and parent_cat.get("subs"):
             sub_cat = parent_cat["subs"][0]
 
-        # 7. Generate 4–5 Ultra Eye-Catching 1024x1024 Product Photos & Upload to Shoopy CDN
-        print(f"   📸 Building {config.PHOTOS_PER_PRODUCT}-photo HD studio gallery...")
+    # 7. Generate 4–5 Ultra Eye-Catching 1024x1024 Product Photos & Upload to Shoopy CDN
+        print(f"   📸 Building {config.PHOTOS_PER_PRODUCT}-photo HD commercial gallery...")
         photo_bytes_list = photo_studio.build_product_photo_gallery(
+            product_name=short_name,
+            search_queries=queries,
             supplier_image_urls=supplier_match.get("gallery_images") or [],
             studio_prompts=pick.get("photo_prompts") or [],
             target_count=config.PHOTOS_PER_PRODUCT,
@@ -163,7 +165,7 @@ def run_merchandising_cycle(
                 f"in '{parent_cat['name']} -> {sub_cat['name'] if sub_cat else ''}' with {len(cdn_urls)} photos."
             )
         else:
-            client.create_product(
+            created_res = client.create_product(
                 short_name=short_name,
                 sku_code=sku_code,
                 sale_price=price_plan["sale_price"],
@@ -178,6 +180,10 @@ def run_merchandising_cycle(
                 qty=config.DEFAULT_STOCK_QTY,
                 brand=config.STORE_NAME,
             )
+            if isinstance(created_res, dict):
+                assigned_sku = created_res.get("prod_sku") or created_res.get("sku")
+                if assigned_sku:
+                    sku_code = str(assigned_sku)
             print(f"   ✅ LIVE ON SHOOPY! SKU: {sku_code} | Price: ₹{price_plan['sale_price']}")
 
         # 9. Save Private Meesho/Flipkart Link + Margin Breakdown to Your Private iPhone Vault!

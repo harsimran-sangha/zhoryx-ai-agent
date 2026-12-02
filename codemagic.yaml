@@ -17,6 +17,7 @@ workflows:
       groups:
         - zhoryx_secrets
       vars:
+        PYTHONUNBUFFERED: "1"
         PRODUCTS_PER_RUN: ${{ inputs.products_per_run }}
         REBUILD_CATEGORIES: ${{ inputs.rebuild_categories }}
         ZHORYX_VAULT_DIR: "$HOME/.zhoryx_vault"
@@ -98,3 +99,33 @@ workflows:
           python3 -m pip install requests Pillow
           mkdir -p "$HOME/.zhoryx_vault"
           python3 agent.py --verify-otp "${{ inputs.otp_code }}" --phone "${{ inputs.phone_number }}"
+
+  # ==========================================================================
+  # LIVE MACOS DESKTOP ON YOUR IPHONE (Via Codemagic Built-in VNC!)
+  # Tick "Enable SSH/VNC access" when starting this build!
+  # ==========================================================================
+  3-mac-live-desktop:
+    name: "🖥️ Live Mac Desktop on iPhone (Tick 'Enable SSH/VNC access')"
+    instance_type: mac_mini_m2
+    max_build_duration: 40
+    inputs:
+      session_minutes:
+        description: "How many minutes to keep the Mac Desktop open? (Cancel anytime when done)"
+        default: "25"
+    cache:
+      cache_paths:
+        - ~/.zhoryx_vault
+    scripts:
+      - name: Launch Chrome on Mac Desktop & Hold Session Open for iPhone VNC
+        script: |
+          mkdir -p "$HOME/.zhoryx_vault"
+          open -a "Google Chrome" "https://web.shoopy.in" || open "https://web.shoopy.in" || true
+          echo "================================================================"
+          echo "✅ MAC DESKTOP IS LIVE!"
+          echo "1. Tap 'Explore build machine via SSH or VNC/RDP client' above."
+          echo "2. Copy Host:Port, Username, and Password into RealVNC Viewer on iPhone."
+          echo "3. Tap 'Cancel build' in Codemagic as soon as you finish to save free minutes!"
+          echo "================================================================"
+          MINS="${{ inputs.session_minutes }}"
+          SECS=$(( ${MINS:-25} * 60 ))
+          sleep "$SECS"

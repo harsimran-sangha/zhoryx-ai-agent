@@ -91,13 +91,13 @@ class ShoopyClient:
             "Referer": "https://web.shoopy.in/login",
         }
         body = {
-            "username": contact,
+            "mobile": contact,
             "channel": "whatsapp" if whatsapp else "sms",
         }
         resp = requests.post(url, json=body, headers=headers, timeout=25)
         if not resp.ok:
             # Try fallback SMS payload format
-            body_sms = {"username": contact, "channel": "sms"}
+            body_sms = {"mobile": contact, "channel": "sms"}
             resp = requests.post(url, json=body_sms, headers=headers, timeout=25)
         if not resp.ok:
             raise RuntimeError(f"OTP Request failed ({resp.status_code}): {resp.text[:300]}")
@@ -347,9 +347,15 @@ class ShoopyClient:
 
         url = f"{self.base_url}/api/v2/business/store/{self.store_id}/product/variations"
         resp = self.session.post(url, json=payload, timeout=45)
-        if resp.status_code == 404:
+        if not resp.ok and resp.status_code != 401:
+            # Retry without custom `sku` in case Shoopy prefers auto-assigning SKU-XXXX on new creates
+            product_no_sku = {k: v for k, v in product_obj.items() if k != "sku"}
+            payload_no_sku = {"product_images": image_urls, "product": product_no_sku, "variations": []}
+            resp = self.session.post(url, json=payload_no_sku, timeout=45)
+        if not resp.ok and resp.status_code != 401:
             fallback_url = f"{self.base_url}/api/v2/business/store/{self.store_id}/product"
-            resp = self.session.post(fallback_url, json=product_obj, timeout=45)
+            product_no_sku = {k: v for k, v in product_obj.items() if k != "sku"}
+            resp = self.session.post(fallback_url, json=product_no_sku, timeout=45)
 
         data = self._check_response(resp, f"create_product:{display_name}")
         return data.get("payload") if isinstance(data, dict) and "payload" in data else data
