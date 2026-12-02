@@ -64,6 +64,7 @@ def run_merchandising_cycle(
         dry_run=dry_run,
     )
     history["categories_initialized"] = True
+    save_history(history)
 
     # 2. Scan Live Store + Vault History so nothing is ever duplicated
     live_titles = ai_merchandiser.scrape_public_store_products()

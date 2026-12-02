@@ -59,7 +59,9 @@ def sync_and_rearrange_categories(
         if matched_parent:
             parent_slug = matched_parent.get("slug") or slugify(target_name)
             needs_rename = (matched_parent.get("name") or "").strip() != target_name
-            needs_photo = should_upgrade_existing_photos or not matched_parent.get("thumbnail")
+            current_thumb = str(matched_parent.get("thumbnail") or "")
+            already_has_hd_cat_photo = ("cat-" in current_thumb and "1796" in current_thumb) or ("shy-pub" in current_thumb and not should_upgrade_existing_photos)
+            needs_photo = force_refresh_photos or (should_upgrade_existing_photos and "cat-175" in current_thumb) or not current_thumb
 
             if (needs_rename or needs_photo) and not dry_run:
                 try:

@@ -14,6 +14,7 @@ SHOOPY_API_BASE = "https://ia.api.shoopy.in"
 
 # Secrets (set in Codemagic 'zhoryx_secrets' Environment Group on your iPhone)
 SHOOPY_ACCESS_TOKEN = os.getenv("SHOOPY_ACCESS_TOKEN", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 # Run Configuration

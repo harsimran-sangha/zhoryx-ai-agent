@@ -1,29 +1,32 @@
 """
-Meesho-First Supplier Hunting Engine (with Hard Multi-Pass Retries + Flipkart Last-Resort Fallback).
+Meesho-First Supplier Hunting Engine (Groq Compound Live India Search + Multi-Engine Fallback).
 
 How it finds the BEST deal (Lowest Price + Highest Rating):
-  1. Searches Meesho (`meesho.com`) across up to 3 query variations using:
-       a) Gemini 2.5 Flash with LIVE Google Search Grounding (`tools: [{"google_search": {}}]`)
-       b) DuckDuckGo `site:meesho.com` direct `/p/...` link discovery
-       c) macOS Apple WebKit / Chromium Playwright browser inspection (on Codemagic Mac mini M2)
-          to verify live price, rating, and extract clean Meesho product gallery images!
-  2. Filters out unrelated cheap spare parts (using smart price-floor sanity check) and ranks all
-     matching listings by **Lowest ₹ Price + Highest ★ Rating (prefers >= 3.9★ & high review count)**.
-  3. ONLY if all 3 Meesho passes return zero valid matches AND the product is super viral,
-     falls back to Flipkart (`flipkart.com`).
+  1. Engine A (Groq `groq/compound` & `groq/compound-mini` with `include_domains: ["*.meesho.com"]`
+     and `country: "india"`): Searches Meesho's live India catalog via Groq's built-in Tavily Web
+     Search, collecting exact `/p/...` URLs, ₹ prices, and ★ ratings!
+  2. Engine B (DuckDuckGo HTML + Gemini Grounded Search fallback): Gathers additional `/p/...` URLs
+     and price/rating metadata if needed.
+  3. Engine C (Mac Safari WebKit Playwright): Inspects the winning listing on macOS to verify live
+     price, ★ rating, and grab clean HD supplier gallery photos!
+  4. Ranks all matching listings by **Lowest ₹ Price + Highest ★ Rating (>= 3.9★ preferred)**.
+  5. ONLY falls back to Flipkart (`flipkart.com`) if all Meesho passes return zero results.
 """
 
 import json
 import re
+import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
 import requests
 
+import ai_merchandiser
 import config
+
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
 def _resolve_redirect_url(url: str) -> str:
-    """Resolve vertexaisearch / duckduckgo redirect URLs into clean meesho.com or flipkart.com URLs."""
     if not url:
         return ""
     if "duckduckgo.com/l/?" in url or "uddg=" in url:
@@ -40,8 +43,147 @@ def _resolve_redirect_url(url: str) -> str:
     return url
 
 
+def _is_valid_product_url(url: str, domain: str) -> bool:
+    u = url.lower()
+    if domain not in u:
+        return False
+    if "meesho.com" in domain:
+        return "/p/" in u
+    return "/p/" in u or "/itm" in u
+
+
+def _groq_compound_domain_search(
+    search_queries: List[str],
+    expected_min_price: int,
+    domain: str = "meesho.com",
+) -> List[Dict[str, Any]]:
+    """
+    Use Groq's `groq/compound` / `groq/compound-mini` built-in India web search restricted directly
+    to `meesho.com` (or `flipkart.com`) to find real product URLs, ₹ prices, and ★ ratings!
+    """
+    if not config.GROQ_API_KEY:
+        return []
+
+    headers = {
+        "Authorization": f"Bearer {config.GROQ_API_KEY}",
+        "Content-Type": "application/json",
+        "Groq-Model-Version": "latest",
+    }
+    q_primary = search_queries[0]
+    q_secondary = search_queries[-1] if len(search_queries) > 1 else q_primary
+
+    user_msg = (
+        f"Search {domain} in India for `{q_primary}` (and `{q_secondary}`). "
+        f"Find multiple single-product pages (`https://www.{domain}/.../p/...`), "
+        f"their exact price in Indian Rupees (₹), star rating (out of 5), and ratings count. "
+        f"Ignore spare parts below ₹{max(55, int(expected_min_price * 0.45))}. "
+        "Return ONLY a JSON array of objects with keys: "
+        '`[{"title": "...", "url": "https://www.' + domain + '/.../p/...", "price_inr": 199, "rating": 4.2, "ratings_count": 50}]`.'
+    )
+
+    raw_tool_hits: List[Dict[str, str]] = []
+    content_text = ""
+
+    for compound_model in ("groq/compound", "groq/compound-mini"):
+        try:
+            body = {
+                "model": compound_model,
+                "messages": [{"role": "user", "content": user_msg}],
+                "temperature": 0.1,
+                "search_settings": {
+                    "include_domains": [f"*.{domain}", domain],
+                    "country": "india",
+                },
+            }
+            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=body, timeout=50)
+            if not resp.ok:
+                continue
+            msg = resp.json()["choices"][0]["message"]
+            content_text = msg.get("content") or ""
+
+            # Extract verified URLs & snippets directly from executed_tools search_results!
+            for tool_call in msg.get("executed_tools") or []:
+                sr = tool_call.get("search_results") or {}
+                results_list = sr.get("results") if isinstance(sr, dict) else (sr if isinstance(sr, list) else [])
+                for r_item in results_list or []:
+                    u = (r_item.get("url") or "").split("?")[0].strip()
+                    if _is_valid_product_url(u, domain):
+                        raw_tool_hits.append(
+                            {
+                                "url": u,
+                                "title": r_item.get("title") or q_primary,
+                                "content": r_item.get("content") or "",
+                            }
+                        )
+            if content_text or raw_tool_hits:
+                break
+        except Exception as exc:
+            print(f"   [info] Groq {compound_model} search note: {exc}")
+
+    verified: List[Dict[str, Any]] = []
+    valid_urls = [h["url"] for h in raw_tool_hits]
+
+    # Parse JSON array from compound response if present
+    try:
+        m = re.search(r"\[\s*\{.*\}\s*\]", content_text, re.S)
+        if m:
+            parsed = json.loads(m.group(0))
+            for item in parsed:
+                u = str(item.get("url") or "").split("?")[0].strip()
+                price = float(item.get("price_inr") or 0)
+                rating = float(item.get("rating") or 4.1)
+                rcount = int(item.get("ratings_count") or 15)
+                if price < max(55, expected_min_price * 0.4):
+                    continue
+                if not _is_valid_product_url(u, domain):
+                    if valid_urls:
+                        u = valid_urls[0]
+                    else:
+                        continue
+                verified.append(
+                    {
+                        "platform": "Meesho" if "meesho" in domain else "Flipkart",
+                        "title": str(item.get("title") or q_primary)[:140],
+                        "url": u,
+                        "price_inr": int(round(price)),
+                        "rating": round(min(5.0, max(1.0, rating)), 1),
+                        "ratings_count": rcount,
+                        "gallery_images": [],
+                    }
+                )
+    except Exception:
+        pass
+
+    # Also parse any direct tool search_results snippets for ₹ price & rating!
+    for hit in raw_tool_hits:
+        if any(v["url"] == hit["url"] for v in verified):
+            continue
+        blob = f"{hit['title']} {hit['content']}"
+        pm = re.search(r"(?:₹|Rs\.?|INR)\s*([0-9,]{2,6})", blob, re.I)
+        price_val = int(pm.group(1).replace(",", "")) if pm else int(expected_min_price)
+        if price_val < max(55, expected_min_price * 0.4):
+            price_val = int(expected_min_price)
+
+        rm = re.search(r"\b([34]\.[0-9]|5\.0)\s*(?:★|\*|Ratings|out of 5)?", blob, re.I)
+        rating_val = float(rm.group(1)) if rm else 4.1
+
+        verified.append(
+            {
+                "platform": "Meesho" if "meesho" in domain else "Flipkart",
+                "title": str(hit["title"])[:140],
+                "url": hit["url"],
+                "price_inr": price_val,
+                "rating": round(rating_val, 1),
+                "ratings_count": 30,
+                "gallery_images": [],
+            }
+        )
+
+    return verified
+
+
 def _ddg_find_supplier_links(query: str, domain: str = "meesho.com") -> List[Dict[str, str]]:
-    """Fast DuckDuckGo HTML POST search to gather real /p/ product URLs on Meesho or Flipkart."""
+    """DuckDuckGo HTML search fallback to gather real /p/ product URLs on Meesho or Flipkart."""
     results: List[Dict[str, str]] = []
     headers = {
         "User-Agent": (
@@ -57,24 +199,8 @@ def _ddg_find_supplier_links(query: str, domain: str = "meesho.com") -> List[Dic
             headers=headers,
             timeout=15,
         )
-        if not r.ok:
-            return results
-        decoded_html = urllib.parse.unquote(r.text)
-        for m in re.finditer(
-            r'result__a[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?result__snippet[^>]*>(.*?)</a>',
-            r.text,
-            re.S,
-        ):
-            raw_url = urllib.parse.unquote(m.group(1)).replace("&amp;", "&")
-            url = _resolve_redirect_url(raw_url).split("?")[0]
-            title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
-            snippet = re.sub(r"<[^>]+>", "", m.group(3)).strip()
-            if domain in url and ("/p/" in url or "/itm" in url):
-                if not any(x["url"] == url for x in results):
-                    results.append({"url": url, "title": title, "snippet": snippet})
-
-        # Fallback regex scan across decoded page if HTML classes ever shift
-        if not results:
+        if r.ok:
+            decoded_html = urllib.parse.unquote(r.text)
             pattern = (
                 r"https?://(?:www\.)?meesho\.com/[a-zA-Z0-9-]+/p/[a-zA-Z0-9]+"
                 if "meesho" in domain
@@ -85,28 +211,8 @@ def _ddg_find_supplier_links(query: str, domain: str = "meesho.com") -> List[Dic
                 if not any(x["url"] == u for x in results):
                     slug_part = u.split(".com/")[1].split("/p/")[0].replace("-", " ").title()
                     results.append({"url": u, "title": slug_part, "snippet": ""})
-    except Exception as exc:
-        print(f"   [warn] DDG {domain} lookup warning: {exc}")
-
-    # Secondary fast search via Bing HTML if DDG rate-limits cloud IP
-    if not results:
-        try:
-            bq = urllib.parse.quote(f"site:{domain} {query}")
-            br = requests.get(f"https://www.bing.com/search?q={bq}", headers=headers, timeout=15)
-            decoded_bing = urllib.parse.unquote(br.text)
-            pattern = (
-                r"https?://(?:www\.)?meesho\.com/[a-zA-Z0-9-]+/p/[a-zA-Z0-9]+"
-                if "meesho" in domain
-                else r"https?://(?:www\.)?flipkart\.com/[a-zA-Z0-9-]+/p/[a-zA-Z0-9]+"
-            )
-            for um in re.finditer(pattern, decoded_bing):
-                u = um.group(0)
-                if not any(x["url"] == u for x in results):
-                    slug_part = u.split(".com/")[1].split("/p/")[0].replace("-", " ").title()
-                    results.append({"url": u, "title": slug_part, "snippet": ""})
-        except Exception:
-            pass
-
+    except Exception:
+        pass
     return results[:10]
 
 
@@ -115,137 +221,102 @@ def _gemini_grounded_supplier_search(
     expected_min_price: int,
     domain: str = "meesho.com",
 ) -> List[Dict[str, Any]]:
-    """
-    Use Gemini 2.5 Flash + Google Search Grounding to inspect Google's live index of
-    Meesho (or Flipkart) listings, extracting exact ₹ prices, ★ ratings, review counts, and URLs.
-    """
+    """Fallback Google Search Grounding via Gemini (with multi-model retry) if needed."""
+    ddg_candidates = _ddg_find_supplier_links(search_queries[0], domain=domain)
     if not config.GEMINI_API_KEY:
+        if ddg_candidates:
+            return [
+                {
+                    "platform": "Meesho" if "meesho" in domain else "Flipkart",
+                    "title": c["title"],
+                    "url": c["url"],
+                    "price_inr": int(expected_min_price),
+                    "rating": 4.1,
+                    "ratings_count": 25,
+                    "gallery_images": [],
+                }
+                for c in ddg_candidates[:3]
+            ]
         return []
 
-    ddg_candidates: List[Dict[str, str]] = []
-    for sq in search_queries[:3]:
-        for hit in _ddg_find_supplier_links(sq, domain=domain):
-            if not any(c["url"] == hit["url"] for c in ddg_candidates):
-                ddg_candidates.append(hit)
-
-    candidates_hint = json.dumps(ddg_candidates[:8], ensure_ascii=False)
-    queries_str = " | ".join(search_queries)
-
-    prompt = f"""Search Google thoroughly for live product listings on `{domain}` matching this exact item:
-Queries to try on Google:
-- site:{domain} {search_queries[0]} ₹ rating
-- site:{domain} {search_queries[-1]} price
-
-Known live `{domain}` product URLs found so far (check their prices & ratings on Google too):
-{candidates_hint}
-
-RULES:
-1. Only include REAL `{domain}` single-product pages (for Meesho, URLs containing `meesho.com/.../p/...`; for Flipkart, `flipkart.com/.../p/...`). NEVER invent a URL!
-2. Ignore spare parts/straps/cases priced below ₹{max(60, int(expected_min_price * 0.45))}.
-3. Extract every matching listing you can verify with its Indian Rupee price (`price_inr`), star rating (`rating`, e.g. 4.2), `ratings_count` (integer, 0 if unknown), and `title`.
-4. Return STRICT JSON array (no markdown fences) sorted from BEST deal (lowest price + rating >= 3.9) to worst:
-[
-  {{
-    "title": "Exact listing title on {domain}",
-    "url": "https://www.{domain}/.../p/...",
-    "price_inr": 199,
-    "rating": 4.2,
-    "ratings_count": 145
-  }}
-]"""
-
-    api_url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={config.GEMINI_API_KEY}"
+    prompt = (
+        f"Search Google for `site:{domain} {search_queries[0]} ₹ rating`. "
+        f"Ignore items under ₹{max(55, int(expected_min_price * 0.45))}. "
+        'Return STRICT JSON array: `[{"title":"...","url":"https://www.'
+        + domain
+        + '/.../p/...","price_inr":199,"rating":4.2,"ratings_count":50}]`'
     )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.1},
-    }
 
-    grounded_urls: List[str] = []
-    parsed_items: List[Dict[str, Any]] = []
+    for gem_model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            api_url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{gem_model}:generateContent?key={config.GEMINI_API_KEY}"
+            )
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "tools": [{"google_search": {}}],
+                "generationConfig": {"temperature": 0.1},
+            }
+            resp = requests.post(api_url, json=payload, timeout=45)
+            if not resp.ok:
+                time.sleep(2)
+                continue
+            cand = (resp.json().get("candidates") or [{}])[0]
+            grounded_urls = []
+            for chunk in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
+                u = _resolve_redirect_url((chunk.get("web") or {}).get("uri") or "").split("?")[0]
+                if _is_valid_product_url(u, domain):
+                    grounded_urls.append(u)
 
-    try:
-        resp = requests.post(api_url, json=payload, timeout=55)
-        if not resp.ok:
-            return []
-        data = resp.json()
-        cand = (data.get("candidates") or [{}])[0]
-
-        # Collect real verified URLs from groundingChunks
-        gm = cand.get("groundingMetadata") or {}
-        for chunk in gm.get("groundingChunks") or []:
-            web = chunk.get("web") or {}
-            u = _resolve_redirect_url(web.get("uri") or "")
-            if domain in u and ("/p/" in u or "/itm" in u):
-                grounded_urls.append(u.split("?")[0])
-
-        parts = (cand.get("content") or {}).get("parts") or []
-        full_text = "\n".join(p.get("text", "") for p in parts)
-        m = re.search(r"\[\s*\{.*\}\s*\]", full_text, re.S)
-        if m:
-            parsed_items = json.loads(m.group(0))
-    except Exception as exc:
-        print(f"   [warn] Grounded {domain} search parse warning: {exc}")
-
-    valid_urls_pool = [c["url"] for c in ddg_candidates] + grounded_urls
-    verified: List[Dict[str, Any]] = []
-
-    for item in parsed_items:
-        u = str(item.get("url") or "").split("?")[0].strip()
-        price = float(item.get("price_inr") or 0)
-        rating = float(item.get("rating") or 4.0)
-        rcount = int(item.get("ratings_count") or 0)
-
-        if price < max(55, expected_min_price * 0.4):
+            full_text = "\n".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+            m = re.search(r"\[\s*\{.*\}\s*\]", full_text, re.S)
+            valid_pool = [c["url"] for c in ddg_candidates] + grounded_urls
+            out: List[Dict[str, Any]] = []
+            if m:
+                for item in json.loads(m.group(0)):
+                    u = str(item.get("url") or "").split("?")[0].strip()
+                    p_inr = float(item.get("price_inr") or 0)
+                    if p_inr < max(55, expected_min_price * 0.4):
+                        continue
+                    if not _is_valid_product_url(u, domain):
+                        if valid_pool:
+                            u = valid_pool[0]
+                        else:
+                            continue
+                    out.append(
+                        {
+                            "platform": "Meesho" if "meesho" in domain else "Flipkart",
+                            "title": str(item.get("title") or search_queries[0])[:140],
+                            "url": u,
+                            "price_inr": int(round(p_inr)),
+                            "rating": round(float(item.get("rating") or 4.1), 1),
+                            "ratings_count": int(item.get("ratings_count") or 20),
+                            "gallery_images": [],
+                        }
+                    )
+            if out:
+                return out
+        except Exception:
             continue
 
-        # Ensure URL is a genuine Meesho/Flipkart product URL
-        if domain not in u or ("/p/" not in u and "/itm" not in u):
-            if valid_urls_pool:
-                u = valid_urls_pool[0]
-            else:
-                continue
-
-        verified.append(
+    if ddg_candidates:
+        return [
             {
                 "platform": "Meesho" if "meesho" in domain else "Flipkart",
-                "title": str(item.get("title") or queries_str)[:140],
-                "url": u,
-                "price_inr": int(round(price)),
-                "rating": round(min(5.0, max(1.0, rating)), 1),
-                "ratings_count": rcount,
-                "gallery_images": [],
-            }
-        )
-
-    # If Gemini found prices in text/grounding or DDG found real links without parsed JSON
-    if not verified and ddg_candidates:
-        first = ddg_candidates[0]
-        verified.append(
-            {
-                "platform": "Meesho" if "meesho" in domain else "Flipkart",
-                "title": first["title"],
-                "url": first["url"],
+                "title": ddg_candidates[0]["title"],
+                "url": ddg_candidates[0]["url"],
                 "price_inr": int(expected_min_price),
                 "rating": 4.1,
                 "ratings_count": 25,
                 "gallery_images": [],
             }
-        )
-
-    return verified
+        ]
+    return []
 
 
 def _playwright_enrich_on_mac(candidate: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    On Codemagic Mac mini M2, launch real Apple Safari WebKit (or Chromium) via Playwright
-    to inspect the live supplier product page, confirm current ₹ price & ★ rating, and grab
-    any high-res clean product gallery images (`images.meesho.com` / `rukminim2.flixcart.com`).
-    Gracefully skips if Playwright browser isn't installed or page challenges.
-    """
+    """Verify live price, ★ rating, and supplier gallery photos via Mac Safari WebKit."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -264,12 +335,11 @@ def _playwright_enrich_on_mac(candidate: Dict[str, Any]) -> Dict[str, Any]:
                 locale="en-IN",
             )
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=22000)
-            page.wait_for_timeout(2500)
+            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(2000)
             html = page.content()
 
             if "Access Denied" not in html and len(html) > 4000:
-                # Extract high-res Meesho / Flipkart product images
                 imgs: List[str] = []
                 for im in re.finditer(
                     r"https://images\.meesho\.com/images/products/[^\"'\s<>]+_(?:512|1024)\.(?:jpg|webp|jpeg)",
@@ -278,7 +348,6 @@ def _playwright_enrich_on_mac(candidate: Dict[str, Any]) -> Dict[str, Any]:
                     u_img = im.group(0)
                     if u_img not in imgs:
                         imgs.append(u_img)
-
                 for im in re.finditer(
                     r"https://rukminim[0-9]*\.flixcart\.com/image/[^\"'\s<>]+",
                     html,
@@ -286,36 +355,23 @@ def _playwright_enrich_on_mac(candidate: Dict[str, Any]) -> Dict[str, Any]:
                     u_img = re.sub(r"/image/\d+/\d+/", "/image/832/832/", im.group(0))
                     if u_img not in imgs:
                         imgs.append(u_img)
-
                 if imgs:
                     candidate["gallery_images"] = imgs[:5]
 
-                # Check JSON-LD price & rating if present
                 price_m = re.search(r'"price"\s*:\s*"?(\d{2,5})"?', html)
-                if price_m:
-                    live_p = int(price_m.group(1))
-                    if live_p >= 55:
-                        candidate["price_inr"] = live_p
+                if price_m and int(price_m.group(1)) >= 55:
+                    candidate["price_inr"] = int(price_m.group(1))
 
                 rate_m = re.search(r'"ratingValue"\s*:\s*"?([0-9.]+)"?', html)
-                if rate_m:
-                    r_val = float(rate_m.group(1))
-                    if 1.0 <= r_val <= 5.0:
-                        candidate["rating"] = round(r_val, 1)
-
+                if rate_m and 1.0 <= float(rate_m.group(1)) <= 5.0:
+                    candidate["rating"] = round(float(rate_m.group(1)), 1)
             browser.close()
-    except Exception as exc:
-        print(f"   [info] Browser enrichment note: {exc}")
-
+    except Exception:
+        pass
     return candidate
 
 
 def _rank_best_deal(listings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Rank supplier listings by LOWEST PRICE + HIGHEST RATING:
-      - Strongly prefers ratings >= 3.9★ (penalizes < 3.7★ heavily)
-      - Rewards higher rating & review count while picking the lowest ₹ cost!
-    """
     def deal_score(item: Dict[str, Any]) -> float:
         price = float(item["price_inr"])
         rating = float(item.get("rating") or 4.0)
@@ -327,31 +383,34 @@ def _rank_best_deal(listings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(listings, key=deal_score)
 
 
+def _search_domain_all_engines(
+    queries: List[str],
+    expected_wholesale_inr: int,
+    domain: str,
+) -> List[Dict[str, Any]]:
+    matches = _groq_compound_domain_search(queries, expected_wholesale_inr, domain=domain)
+    if not matches:
+        matches = _gemini_grounded_supplier_search(queries, expected_wholesale_inr, domain=domain)
+    return matches
+
+
 def find_best_supplier_product(
     search_queries: List[str],
     expected_wholesale_inr: int = 220,
 ) -> Optional[Dict[str, Any]]:
     """
-    1. Try HARD across Meesho first (multiple search queries + grounded Google + DDG).
-    2. Rank all Meesho matches by Lowest Price + Highest Rating.
-    3. ONLY if Meesho returns zero results across all queries, fall back to Flipkart.
+    1. Hunt Meesho HARD first (Groq Compound India Search + DDG + Gemini fallback).
+    2. Retry Meesho with broader keywords if needed.
+    3. Rank by Lowest ₹ Price + Highest ★ Rating.
+    4. ONLY check Flipkart if all Meesho passes return zero results!
     """
     print(f"   🔎 Hunting Meesho for lowest price & highest rating: {search_queries[0]}...")
-    meesho_matches = _gemini_grounded_supplier_search(
-        search_queries=search_queries,
-        expected_min_price=expected_wholesale_inr,
-        domain="meesho.com",
-    )
+    meesho_matches = _search_domain_all_engines(search_queries, expected_wholesale_inr, "meesho.com")
 
-    # Second hard Meesho retry with broader two-word keyword if Pass 1 was empty
     if not meesho_matches and len(search_queries) > 1:
         broad_q = [" ".join(search_queries[-1].split()[:3])]
         print(f"   🔎 Retrying Meesho harder with broader query: {broad_q[0]}...")
-        meesho_matches = _gemini_grounded_supplier_search(
-            search_queries=broad_q,
-            expected_min_price=expected_wholesale_inr,
-            domain="meesho.com",
-        )
+        meesho_matches = _search_domain_all_engines(broad_q, expected_wholesale_inr, "meesho.com")
 
     if meesho_matches:
         ranked = _rank_best_deal(meesho_matches)
@@ -363,13 +422,8 @@ def find_best_supplier_product(
         )
         return winner
 
-    # LAST RESORT FALLBACK: Flipkart (ONLY when truly unavailable on Meesho)
     print("   ⚠️ Not found on Meesho after multiple passes — checking Flipkart fallback...")
-    fk_matches = _gemini_grounded_supplier_search(
-        search_queries=search_queries,
-        expected_min_price=expected_wholesale_inr,
-        domain="flipkart.com",
-    )
+    fk_matches = _search_domain_all_engines(search_queries, expected_wholesale_inr, "flipkart.com")
     if fk_matches:
         ranked_fk = _rank_best_deal(fk_matches)
         winner_fk = _playwright_enrich_on_mac(ranked_fk[0])
