@@ -5,7 +5,7 @@ workflows:
   zhoryx-auto-agent:
     name: "🚀 Zhoryx 24/7 Trendy Meesho -> Shoopy AI Agent"
     instance_type: mac_mini_m2
-    max_build_duration: 35
+    max_build_duration: 60
     inputs:
       products_per_run:
         description: "How many ultra-trending Meesho products to add right now?"

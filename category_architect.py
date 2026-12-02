@@ -27,14 +27,18 @@ def sync_and_rearrange_categories(
     print("\n🗂️  Checking & Organizing Storefront Categories + Sub-Categories...")
     raw_tree = [] if dry_run else client.get_categories()
 
-    # Flatten existing parent & child categories for matching
+    # Flatten existing parent (level 0) & child (level 1) categories properly
     existing_parents: Dict[str, Dict[str, Any]] = {}
     existing_children: Dict[str, Dict[str, Any]] = {}
 
     for cat in raw_tree:
         cname = (cat.get("name") or "").strip()
+        is_sub = bool(cat.get("parent_cat_slug")) or int(cat.get("level") or 0) > 0
         if cname:
-            existing_parents[cname.lower()] = cat
+            if is_sub:
+                existing_children[cname.lower()] = cat
+            else:
+                existing_parents[cname.lower()] = cat
         for child in cat.get("children") or []:
             ch_name = (child.get("name") or "").strip()
             if ch_name:
@@ -176,10 +180,11 @@ def sync_and_rearrange_categories(
             parent_info["subs"].append(sub_entry)
             catalog_lookup["subcategories"][sub_name.lower()] = sub_entry
 
-    # Keep any extra user-created categories at the end so nothing gets lost
+    # Keep any extra user-created top-level categories at the end so nothing gets lost
     for cat in raw_tree:
+        is_sub = bool(cat.get("parent_cat_slug")) or int(cat.get("level") or 0) > 0
         s = cat.get("slug")
-        if s and s not in ordered_parent_slugs:
+        if s and not is_sub and s not in ordered_parent_slugs:
             ordered_parent_slugs.append(s)
 
     if not dry_run and ordered_parent_slugs:
