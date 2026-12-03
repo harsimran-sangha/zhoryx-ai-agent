@@ -18,7 +18,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 # Run Configuration
-PRODUCTS_PER_RUN = int(os.getenv("PRODUCTS_PER_RUN", "3"))
+PRODUCTS_PER_RUN = int(os.getenv("PRODUCTS_PER_RUN", "10"))
 PHOTOS_PER_PRODUCT = int(os.getenv("PHOTOS_PER_PRODUCT", "5"))  # 4-5 eye-catching photos per product
 DEFAULT_STOCK_QTY = int(os.getenv("DEFAULT_STOCK_QTY", "200"))
 REBUILD_CATEGORIES_AND_PHOTOS = os.getenv("REBUILD_CATEGORIES", "auto").strip().lower()

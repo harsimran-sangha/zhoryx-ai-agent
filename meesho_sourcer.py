@@ -221,7 +221,7 @@ def _gemini_grounded_supplier_search(
     expected_min_price: int,
     domain: str = "meesho.com",
 ) -> List[Dict[str, Any]]:
-    """Fallback Google Search Grounding via Gemini (with multi-model retry) if needed."""
+    """Primary Google Search Grounding via Gemini to find lowest-price + highest-rated Meesho listings."""
     ddg_candidates = _ddg_find_supplier_links(search_queries[0], domain=domain)
     if not config.GEMINI_API_KEY:
         if ddg_candidates:
@@ -239,66 +239,77 @@ def _gemini_grounded_supplier_search(
             ]
         return []
 
+    q_primary = search_queries[0]
+    q_alt = search_queries[-1] if len(search_queries) > 1 else q_primary
+    ddg_hint = json.dumps([c["url"] for c in ddg_candidates[:5]]) if ddg_candidates else "[]"
+
     prompt = (
-        f"Search Google for `site:{domain} {search_queries[0]} ₹ rating`. "
-        f"Ignore items under ₹{max(55, int(expected_min_price * 0.45))}. "
+        f"Search Google in India for `site:{domain} {q_primary}` and `site:{domain} {q_alt} ₹ rating`. "
+        f"Known real URLs on {domain} (if helpful): {ddg_hint}. "
+        f"Find multiple single-product listings (`https://www.{domain}/.../p/...`), their exact price in ₹, "
+        f"star rating out of 5, and ratings count so we can pick the lowest price with the highest rating. "
+        f"Ignore spare parts below ₹{max(55, int(expected_min_price * 0.45))}. "
         'Return STRICT JSON array: `[{"title":"...","url":"https://www.'
         + domain
         + '/.../p/...","price_inr":199,"rating":4.2,"ratings_count":50}]`'
     )
 
-    for gem_model in ("gemini-2.5-flash", "gemini-2.0-flash"):
-        try:
-            api_url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{gem_model}:generateContent?key={config.GEMINI_API_KEY}"
-            )
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "tools": [{"google_search": {}}],
-                "generationConfig": {"temperature": 0.1},
-            }
-            resp = requests.post(api_url, json=payload, timeout=45)
-            if not resp.ok:
-                time.sleep(2)
-                continue
-            cand = (resp.json().get("candidates") or [{}])[0]
-            grounded_urls = []
-            for chunk in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
-                u = _resolve_redirect_url((chunk.get("web") or {}).get("uri") or "").split("?")[0]
-                if _is_valid_product_url(u, domain):
-                    grounded_urls.append(u)
-
-            full_text = "\n".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
-            m = re.search(r"\[\s*\{.*\}\s*\]", full_text, re.S)
-            valid_pool = [c["url"] for c in ddg_candidates] + grounded_urls
-            out: List[Dict[str, Any]] = []
-            if m:
-                for item in json.loads(m.group(0)):
-                    u = str(item.get("url") or "").split("?")[0].strip()
-                    p_inr = float(item.get("price_inr") or 0)
-                    if p_inr < max(55, expected_min_price * 0.4):
+    for gem_model in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        for attempt in range(2):
+            try:
+                api_url = (
+                    f"https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{gem_model}:generateContent?key={config.GEMINI_API_KEY}"
+                )
+                payload = {
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "tools": [{"google_search": {}}],
+                    "generationConfig": {"temperature": 0.1},
+                }
+                resp = requests.post(api_url, json=payload, timeout=50)
+                if not resp.ok:
+                    if resp.status_code in (429, 500, 503):
+                        time.sleep(3 * (attempt + 1))
                         continue
-                    if not _is_valid_product_url(u, domain):
-                        if valid_pool:
-                            u = valid_pool[0]
-                        else:
+                    break
+                cand = (resp.json().get("candidates") or [{}])[0]
+                grounded_urls = []
+                for chunk in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
+                    u = _resolve_redirect_url((chunk.get("web") or {}).get("uri") or "").split("?")[0]
+                    if _is_valid_product_url(u, domain):
+                        grounded_urls.append(u)
+
+                full_text = "\n".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+                m = re.search(r"\[\s*\{.*\}\s*\]", full_text, re.S)
+                valid_pool = [c["url"] for c in ddg_candidates] + grounded_urls
+                out: List[Dict[str, Any]] = []
+                if m:
+                    for item in json.loads(m.group(0)):
+                        u = _resolve_redirect_url(str(item.get("url") or "")).split("?")[0].strip()
+                        p_inr = float(item.get("price_inr") or 0)
+                        if p_inr < max(55, expected_min_price * 0.4):
                             continue
-                    out.append(
-                        {
-                            "platform": "Meesho" if "meesho" in domain else "Flipkart",
-                            "title": str(item.get("title") or search_queries[0])[:140],
-                            "url": u,
-                            "price_inr": int(round(p_inr)),
-                            "rating": round(float(item.get("rating") or 4.1), 1),
-                            "ratings_count": int(item.get("ratings_count") or 20),
-                            "gallery_images": [],
-                        }
-                    )
-            if out:
-                return out
-        except Exception:
-            continue
+                        if not _is_valid_product_url(u, domain):
+                            if valid_pool:
+                                u = valid_pool[0]
+                            else:
+                                continue
+                        out.append(
+                            {
+                                "platform": "Meesho" if "meesho" in domain else "Flipkart",
+                                "title": str(item.get("title") or q_primary)[:140],
+                                "url": u,
+                                "price_inr": int(round(p_inr)),
+                                "rating": round(float(item.get("rating") or 4.1), 1),
+                                "ratings_count": int(item.get("ratings_count") or 20),
+                                "gallery_images": [],
+                            }
+                        )
+                if out:
+                    return out
+                break
+            except Exception:
+                break
 
     if ddg_candidates:
         return [
@@ -388,9 +399,11 @@ def _search_domain_all_engines(
     expected_wholesale_inr: int,
     domain: str,
 ) -> List[Dict[str, Any]]:
-    matches = _groq_compound_domain_search(queries, expected_wholesale_inr, domain=domain)
+    # Primary: Google Gemini Grounded Search (+ DuckDuckGo real /p/ link verification)
+    matches = _gemini_grounded_supplier_search(queries, expected_wholesale_inr, domain=domain)
+    # Optional backup: Groq Compound if Gemini ever returns empty
     if not matches:
-        matches = _gemini_grounded_supplier_search(queries, expected_wholesale_inr, domain=domain)
+        matches = _groq_compound_domain_search(queries, expected_wholesale_inr, domain=domain)
     return matches
 
 

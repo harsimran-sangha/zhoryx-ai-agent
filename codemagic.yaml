@@ -8,8 +8,8 @@ workflows:
     max_build_duration: 60
     inputs:
       products_per_run:
-        description: "How many ultra-trending Meesho products to add right now?"
-        default: "3"
+        description: "How many ultra-trending Meesho products to add right now? (Default: 10)"
+        default: "10"
       rebuild_categories:
         description: "Force refresh all Category & Sub-Category photos? (auto / true)"
         default: "auto"
@@ -35,7 +35,7 @@ workflows:
       - name: Run Zhoryx AI Agent (Categories + Meesho Sourcing + 5 Photos + Margin)
         script: |
           mkdir -p "$HOME/.zhoryx_vault"
-          python3 agent.py --count "${PRODUCTS_PER_RUN:-3}"
+          python3 agent.py --count "${PRODUCTS_PER_RUN:-10}"
 
       - name: Sync Private Supplier Links to Private GitHub Repo (Optional if GITHUB_PAT set)
         script: |

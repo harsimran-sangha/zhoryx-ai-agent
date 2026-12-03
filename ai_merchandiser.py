@@ -1,7 +1,7 @@
 """
-Zhoryx Viral Indian Trend Hunter & Copywriter (Groq Primary + Multi-Model Gemini Fallback).
-Uses Groq LPU (`llama-3.3-70b-versatile` / `openai/gpt-oss-120b`) at ~400 tokens/sec so you NEVER
-get stuck on Google Gemini 503 high-demand spikes, with automatic multi-model failover!
+Zhoryx Viral Indian Trend Hunter & Copywriter (Gemini Primary + Automatic Multi-Model Backup).
+Uses your upgraded Gemini API (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`)
+as the #1 primary brain, chunked cleanly in batches of 5 so 10+ products run smoothly every time!
 """
 
 import json
@@ -71,10 +71,39 @@ def _extract_json_payload(raw_text: str) -> Any:
 
 def call_llm_json(prompt: str, temperature: float = 0.8) -> Any:
     """
-    1. Try Groq API first across 4 ultra-fast production models (if GROQ_API_KEY is set).
-    2. Automatically fall back to Gemini across 3 models with backoff (if GEMINI_API_KEY is set).
+    1. Try Google Gemini API FIRST (Primary) across 3 models with automatic retry backoff.
+    2. Optional fallback to Groq only if Gemini is ever unreachable and GROQ_API_KEY is set.
     """
     errors: List[str] = []
+
+    if config.GEMINI_API_KEY:
+        for gem_model in GEMINI_MODELS:
+            for attempt in range(3):
+                try:
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{gem_model}:generateContent?key={config.GEMINI_API_KEY}"
+                    )
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": temperature,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    resp = requests.post(url, json=payload, timeout=60)
+                    if resp.ok:
+                        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        print(f"   ✨ Generated via Gemini ({gem_model})")
+                        return _extract_json_payload(txt)
+                    errors.append(f"Gemini {gem_model}: {resp.status_code} {resp.text[:140]}")
+                    if resp.status_code in (429, 500, 503):
+                        time.sleep(3 * (attempt + 1))
+                        continue
+                    break
+                except Exception as exc:
+                    errors.append(f"Gemini {gem_model} exc: {exc}")
+                    break
 
     if config.GROQ_API_KEY:
         headers = {
@@ -98,41 +127,12 @@ def call_llm_json(prompt: str, temperature: float = 0.8) -> Any:
                 resp = requests.post(GROQ_CHAT_URL, headers=headers, json=body, timeout=45)
                 if resp.ok:
                     txt = resp.json()["choices"][0]["message"]["content"]
-                    print(f"   ⚡ Generated via Groq ({model_id})")
+                    print(f"   ⚡ Generated via Backup Groq ({model_id})")
                     return _extract_json_payload(txt)
                 errors.append(f"Groq {model_id}: {resp.status_code} {resp.text[:160]}")
             except Exception as exc:
                 errors.append(f"Groq {model_id} exc: {exc}")
             time.sleep(1.5)
-
-    if config.GEMINI_API_KEY:
-        for gem_model in GEMINI_MODELS:
-            for attempt in range(2):
-                try:
-                    url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{gem_model}:generateContent?key={config.GEMINI_API_KEY}"
-                    )
-                    payload = {
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {
-                            "temperature": temperature,
-                            "responseMimeType": "application/json",
-                        },
-                    }
-                    resp = requests.post(url, json=payload, timeout=55)
-                    if resp.ok:
-                        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        print(f"   ✨ Generated via Gemini ({gem_model})")
-                        return _extract_json_payload(txt)
-                    errors.append(f"Gemini {gem_model}: {resp.status_code} {resp.text[:140]}")
-                    if resp.status_code in (429, 500, 503):
-                        time.sleep(4 * (attempt + 1))
-                        continue
-                    break
-                except Exception as exc:
-                    errors.append(f"Gemini {gem_model} exc: {exc}")
-                    break
 
     if not config.GROQ_API_KEY and not config.GEMINI_API_KEY:
         raise RuntimeError(
