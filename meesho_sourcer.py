@@ -351,19 +351,20 @@ def _playwright_enrich_on_mac(candidate: Dict[str, Any]) -> Dict[str, Any]:
             html = page.content()
 
             if "Access Denied" not in html and len(html) > 4000:
+                unescaped = html.replace("\\/", "/")
                 imgs: List[str] = []
                 for im in re.finditer(
-                    r"https://images\.meesho\.com/images/products/[^\"'\s<>]+_(?:512|1024)\.(?:jpg|webp|jpeg)",
-                    html,
+                    r"https://images\.meesho\.com/images/products/[^\"'\s<>\\]+_(?:400|512|1024)\.(?:jpg|webp|jpeg|png)",
+                    unescaped,
                 ):
-                    u_img = im.group(0)
+                    u_img = re.sub(r"_400\.", "_512.", im.group(0))
                     if u_img not in imgs:
                         imgs.append(u_img)
                 for im in re.finditer(
-                    r"https://rukminim[0-9]*\.flixcart\.com/image/[^\"'\s<>]+",
-                    html,
+                    r"https://rukminim[0-9]*\.flixcart\.com/image/[^\"'\s<>\\]+",
+                    unescaped,
                 ):
-                    u_img = re.sub(r"/image/\d+/\d+/", "/image/832/832/", im.group(0))
+                    u_img = re.sub(r"/image/\d+/\d+/", "/image/1024/1024/", im.group(0))
                     if u_img not in imgs:
                         imgs.append(u_img)
                 if imgs:

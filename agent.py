@@ -142,6 +142,9 @@ def run_merchandising_cycle(
                 studio_prompts=pick.get("photo_prompts") or [],
                 target_count=config.PHOTOS_PER_PRODUCT,
             )
+            if len(photo_bytes_list) < 2:
+                print(f"   ⚠️ Skipping '{full_title}' — fewer than 2 verified matching photos found.")
+                continue
 
             cdn_urls: List[str] = []
             for p_i, img_bytes in enumerate(photo_bytes_list, start=1):
